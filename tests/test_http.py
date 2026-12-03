@@ -15,7 +15,7 @@ EXAMPLE = json.loads(
 )
 
 
-class HTTPScenarios(unittest.TestCase):
+class Harness(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -52,6 +52,14 @@ class HTTPScenarios(unittest.TestCase):
         status, result = self.call("assessments/preview", {**EXAMPLE["query"], **changes})
         self.assertEqual(status, 200)
         return result
+
+    def register(self, resource, **body):
+        status, result = self.call(resource, body)
+        self.assertEqual(status, 201, result)
+        return result
+
+
+class HTTPScenarios(Harness):
 
     def test_duplicate_issuance_and_replay_after_backdated_partial_revocation(self):
         self.assertEqual(self.call("health"), (200, {"status": "ok"}))
@@ -155,3 +163,112 @@ class HTTPScenarios(unittest.TestCase):
         self.assertFalse(result["digest_matches"])
         self.assertFalse(result["replay_matches"])
         self.assertFalse(result["valid"])
+
+
+DRIFT_CERTIFICATE = {
+    "id": "DRIFT",
+    "source": "probe",
+    "target": "reference",
+    "issuer": "review",
+    "input_unit": "degC",
+    "output_unit": "K",
+    "min": "-30",
+    "max": "100",
+    "scale": "1",
+    "offset": "0",
+    "standard_uncertainty": "0.02",
+    "from": "2026-01-01T00:00:00Z",
+    "until": "2027-01-01T00:00:00Z",
+    "temperature_coefficient": "0.01",
+    "reference_temperature": "293.15",
+    "temperature_window": "PT15M",
+}
+
+
+class DriftScenarios(Harness):
+    """Ambient compensation for drift-bearing certificates."""
+
+    def ambient(self, **body):
+        return self.register("ambients", **body)
+
+    def test_compensation_propagates_temperature_uncertainty(self):
+        self.register("certificates", **DRIFT_CERTIFICATE)
+        missing = self.preview()
+        self.assertEqual(missing["status"], "MULTIPLE_PATHS")
+        self.assertIn({"prefix": [], "certificate": "DRIFT",
+                       "reason": "ambient_temperature_unavailable"}, missing["rejections"])
+
+        self.ambient(id="warm", reading="run-01", unit="degC", value="23.15",
+                     standard_uncertainty="0.1", observed_at="2026-06-01T08:05:00Z")
+        result = self.preview()
+        self.assertEqual(result["status"], "MULTIPLE_PATHS")
+        drift = next(path for path in result["paths"] if path["certificates"] == ["DRIFT"])
+        step = drift["steps"][0]
+        self.assertEqual(step["temperature_difference"], "3.15")
+        self.assertEqual(step["correction"], "0.0315")
+        self.assertEqual(drift["result"]["value"], "293.1815")
+        # sqrt((0.05)^2 + (0.02)^2 + (0.01 * 0.1)^2)
+        self.assertEqual(drift["result"]["standard_uncertainty"],
+                         "0.0538609320379809246390078189100590459594310069830751576435940")
+
+    def test_ambient_must_be_same_sampling_and_within_window(self):
+        self.register("certificates", **DRIFT_CERTIFICATE)
+        self.register("readings", id="other-run", instrument="probe", unit="degC",
+                      value="20", standard_uncertainty="0.05",
+                      observed_at="2026-06-01T08:00:00Z")
+        # Different sampling and outside the certificate window are both unusable.
+        self.ambient(id="different-sampling", reading="other-run", unit="degC", value="20",
+                     standard_uncertainty="0.1", observed_at="2026-06-01T08:01:00Z")
+        self.ambient(id="too-late", reading="run-01", unit="degC", value="20",
+                     standard_uncertainty="0.1", observed_at="2026-06-01T08:16:00Z")
+        result = self.preview()
+        self.assertNotIn(["DRIFT"], [path["certificates"] for path in result["paths"]])
+        self.assertIn({"prefix": [], "certificate": "DRIFT",
+                       "reason": "ambient_temperature_unavailable"}, result["rejections"])
+
+        self.ambient(id="edge", reading="run-01", unit="degC", value="20",
+                     standard_uncertainty="0.1", observed_at="2026-06-01T08:15:00Z")
+        paths = [path["certificates"] for path in self.preview()["paths"]]
+        self.assertIn(["DRIFT"], paths)
+
+    def test_drift_free_chains_survive_missing_ambient(self):
+        self.register("certificates", **DRIFT_CERTIFICATE)
+        result = self.preview()
+        self.assertEqual([p["certificates"] for p in result["paths"]],
+                         [["P-BENCH", "B-REF"], ["P-DIRECT"]])
+        self.assertIn({"prefix": [], "certificate": "DRIFT",
+                       "reason": "ambient_temperature_unavailable"}, result["rejections"])
+
+    def test_later_ambient_new_review_does_not_rewrite_prior_proof(self):
+        self.register("certificates", **DRIFT_CERTIFICATE)
+        _, proof = self.call("proofs", EXAMPLE["query"])
+        self.assertEqual([p["certificates"] for p in proof["assessment"]["paths"]],
+                         [["P-BENCH", "B-REF"], ["P-DIRECT"]])
+        self.ambient(id="warm", reading="run-01", unit="degC", value="23.15",
+                     standard_uncertainty="0.1", observed_at="2026-06-01T08:05:00Z")
+        # A later review now also admits the compensated drift chain.
+        current = self.preview()
+        self.assertEqual([p["certificates"] for p in current["paths"]],
+                         [["DRIFT"], ["P-BENCH", "B-REF"], ["P-DIRECT"]])
+        # The earlier proof replays unchanged at its frozen cutoff.
+        status, verified = self.call(f"proofs/{proof['id']}/verify")
+        self.assertEqual(status, 200)
+        self.assertTrue(verified["valid"])
+        self.assertTrue(verified["replay_matches"])
+        self.assertEqual(self.call(f"proofs/{proof['id']}")[1], proof)
+
+    def test_ambient_validation(self):
+        self.assertEqual(self.call("ambients", {"id": "bad-dimension", "reading": "run-01",
+                                                "unit": "m", "value": "1",
+                                                "standard_uncertainty": "0.1",
+                                                "observed_at": "2026-06-01T08:01:00Z"})[0], 400)
+        self.assertEqual(self.call("ambients", {"id": "unknown-reading", "reading": "missing",
+                                                "unit": "K", "value": "293.15",
+                                                "standard_uncertainty": "0.1",
+                                                "observed_at": "2026-06-01T08:01:00Z"})[0], 404)
+        partial = {key: value for key, value in DRIFT_CERTIFICATE.items()
+                   if key != "temperature_window"}
+        self.assertEqual(self.call("certificates", partial)[0], 400)
+        wrong_window = {**DRIFT_CERTIFICATE, "id": "bad-window",
+                        "temperature_window": "15M"}
+        self.assertEqual(self.call("certificates", wrong_window)[0], 400)

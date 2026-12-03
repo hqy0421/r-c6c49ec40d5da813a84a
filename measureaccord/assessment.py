@@ -3,7 +3,7 @@
 from collections import defaultdict
 
 from . import metrology
-from .catalog import fields, identifier, moment
+from .catalog import duration, fields, identifier, instant, moment, seconds
 from .trust import SearchBudget, Trust, within
 
 
@@ -22,6 +22,29 @@ def request(payload):
 
 def instrument_range(instrument):
     return metrology.bounds(instrument, instrument["unit"])
+
+
+def ambient_observation(snapshot, reading, certificate, at):
+    """Select the same-sampling ambient observation a certificate may use.
+
+    Only observations registered for the query's reading (the same sampling)
+    that were themselves observed by the assessment instant and lie within the
+    certificate's declared time window are candidates. The closest in time wins,
+    with the identifier breaking ties so replay stays deterministic.
+    """
+    window = duration(certificate["temperature_window"])
+    observed_at = instant(reading["observed_at"])
+    best = None
+    for record in snapshot.records["ambients"].values():
+        if record["reading"] != reading["id"] or record["observed_at"] > at:
+            continue
+        offset = abs(seconds(instant(record["observed_at"]) - observed_at))
+        if offset > window:
+            continue
+        rank = (offset, record["id"])
+        if best is None or rank < best[0]:
+            best = (rank, record)
+    return best[1] if best is not None else None
 
 
 def evaluate(snapshot, query):
@@ -78,6 +101,8 @@ def evaluate(snapshot, query):
                 continue
             revocations = trust.revocation_ids("certificates", key)
             rights = trust.recognition_paths(certificate["issuer"])
+            ambient = None
+            ambient_signal = None
             reason = None
             if revocations:
                 reason = "certificate_revoked"
@@ -87,8 +112,14 @@ def evaluate(snapshot, query):
                 reason = "issuer_not_recognized"
             elif not metrology.bounds(certificate, certificate["input_unit"]).covers(signal.envelope):
                 reason = "certificate_range_exceeded"
-            else:
-                output = metrology.apply_certificate(signal, certificate)
+            elif metrology.drifts(certificate):
+                ambient = ambient_observation(snapshot, reading, certificate, query["at"])
+                if ambient is None:
+                    reason = "ambient_temperature_unavailable"
+                else:
+                    ambient_signal = metrology.temperature(ambient)
+            if reason is None:
+                output = metrology.apply_certificate(signal, certificate, ambient_signal)
                 if not instrument_range(snapshot.get("instruments", destination)).covers(output.envelope):
                     reason = "destination_range_exceeded"
             if reason:
@@ -109,6 +140,17 @@ def evaluate(snapshot, query):
                 "input": signal.evidence(),
                 "output": output.evidence(),
             }
+            if ambient is not None:
+                step["ambient"] = {
+                    "id": ambient["id"],
+                    "observed_at": ambient["observed_at"],
+                    "value": metrology.shown(ambient_signal.value),
+                    "standard_uncertainty": metrology.shown(ambient_signal.standard),
+                }
+                step["temperature_difference"] = metrology.shown(
+                    metrology.temperature_difference(certificate, ambient_signal))
+                step["correction"] = metrology.shown(
+                    metrology.correction(certificate, ambient_signal))
             pending.append((destination, visited | {destination}, output, (*steps, step)))
 
     candidates.sort(key=lambda item: item["certificates"])

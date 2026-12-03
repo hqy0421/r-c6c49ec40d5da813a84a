@@ -108,13 +108,45 @@ def from_reading(record):
     )
 
 
-def apply_certificate(signal, certificate):
-    """Coefficients are in canonical dimensions, regardless of submitted range units."""
+def temperature(record):
+    """An ambient observation is structurally an ordinary reading signal."""
+    return from_reading(record)
+
+
+def drifts(certificate):
+    """Only a nonzero ambient coefficient makes a certificate drift-bearing."""
+    return "temperature_coefficient" in certificate and number(
+        certificate["temperature_coefficient"]) != 0
+
+
+def temperature_difference(certificate, ambient):
+    """Ambient deviation from the certificate's reference temperature, in kelvin."""
+    with localcontext(prec=PRECISION):
+        return ambient.value - number(certificate["reference_temperature"])
+
+
+def correction(certificate, ambient):
+    """Output-unit correction induced by the ambient deviation."""
+    with localcontext(prec=PRECISION):
+        return number(certificate["temperature_coefficient"]) * temperature_difference(
+            certificate, ambient)
+
+
+def apply_certificate(signal, certificate, ambient=None):
+    """Coefficients are in canonical dimensions, regardless of submitted range units.
+
+    ``ambient`` is a temperature signal. Only drift-bearing certificates consume
+    it; its uncertainty is propagated through the temperature coefficient and
+    summed in quadrature with the other terms.
+    """
     with localcontext(prec=PRECISION):
         scale = number(certificate["scale"])
         offset = number(certificate["offset"])
         extra = uncertainty(certificate["standard_uncertainty"], certificate["output_unit"])
-        return Signal(
-            signal.value * scale + offset,
-            ((signal.standard * scale) ** 2 + extra ** 2).sqrt(),
-        )
+        value = signal.value * scale + offset
+        variance = (signal.standard * scale) ** 2 + extra ** 2
+        if ambient is not None and drifts(certificate):
+            coefficient = number(certificate["temperature_coefficient"])
+            value += correction(certificate, ambient)
+            variance += (coefficient * ambient.standard) ** 2
+        return Signal(value, variance.sqrt())

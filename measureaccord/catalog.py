@@ -6,12 +6,25 @@ import sqlite3
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from decimal import Decimal
 
 from . import metrology
 
 
-KINDS = ("labs", "instruments", "certificates", "recognitions", "readings", "revocations")
+KINDS = ("labs", "instruments", "certificates", "recognitions", "readings", "ambients",
+         "revocations")
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}", re.ASCII)
+
+CERTIFICATE_FIELDS = ("id", "source", "target", "issuer", "input_unit", "output_unit",
+                      "min", "max", "scale", "offset", "standard_uncertainty", "from", "until")
+CERTIFICATE_DRIFT_FIELDS = ("temperature_coefficient", "reference_temperature",
+                            "temperature_window")
+DURATION = re.compile(
+    r"P(?:(?P<weeks>[0-9]+)W)?(?:(?P<days>[0-9]+)D)?"
+    r"(?:T(?:(?P<hours>[0-9]+)H)?(?:(?P<minutes>[0-9]+)M)?"
+    r"(?:(?P<seconds>[0-9]+(?:\.[0-9]+)?)S)?)?",
+    re.ASCII,
+)
 
 TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?Z")
 
@@ -59,6 +72,16 @@ def moment(value):
     return result.astimezone(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
+def instant(value):
+    """Parse a stored, normalized UTC timestamp into an aware datetime."""
+    return datetime.fromisoformat(value[:-1] + "+00:00")
+
+
+def seconds(delta):
+    """An exact Decimal number of seconds for a timedelta."""
+    return Decimal(delta.days * 86400 + delta.seconds) + Decimal(delta.microseconds) / 1_000_000
+
+
 def fields(row, *names):
     if set(row) != set(names):
         raise ValueError("expected fields: " + ", ".join(names))
@@ -69,6 +92,22 @@ def period(row):
     row["until"] = moment(row["until"])
     if row["from"] >= row["until"]:
         raise ValueError("invalid half-open time period")
+
+
+def duration(value):
+    """Parse a positive ISO 8601 duration such as ``PT30M`` into Decimal seconds."""
+    if not isinstance(value, str) or not value or len(value) > 40:
+        raise ValueError("use a positive ISO 8601 duration")
+    match = DURATION.fullmatch(value)
+    if match is None or not any(match.groupdict().values()):
+        raise ValueError("use a positive ISO 8601 duration")
+    parts = {name: (text or "0") for name, text in match.groupdict().items()}
+    seconds = (int(parts["weeks"]) * 604800 + int(parts["days"]) * 86400
+               + int(parts["hours"]) * 3600 + int(parts["minutes"]) * 60
+               + metrology.number(parts["seconds"]))
+    if seconds <= 0:
+        raise ValueError("use a positive ISO 8601 duration")
+    return seconds
 
 
 def lookup(db, kind, key):
@@ -94,8 +133,14 @@ def validate(db, kind, row):
         lookup(db, "labs", row["lab"])
         metrology.bounds(row, row["unit"])
     elif kind == "certificates":
-        fields(row, "id", "source", "target", "issuer", "input_unit", "output_unit",
-               "min", "max", "scale", "offset", "standard_uncertainty", "from", "until")
+        plain, drift_fields = set(CERTIFICATE_FIELDS), set(CERTIFICATE_DRIFT_FIELDS)
+        if set(row) == plain:
+            drift = False
+        elif set(row) == plain | drift_fields:
+            drift = True
+        else:
+            expected = plain | drift_fields if plain & set(row) & drift_fields else plain
+            raise ValueError("expected fields: " + ", ".join(sorted(expected)))
         source = lookup(db, "instruments", row["source"])
         target = lookup(db, "instruments", row["target"])
         lookup(db, "labs", row["issuer"])
@@ -110,6 +155,10 @@ def validate(db, kind, row):
         metrology.number(row["offset"])
         metrology.uncertainty(row["standard_uncertainty"], row["output_unit"])
         period(row)
+        if drift:
+            metrology.number(row["temperature_coefficient"])
+            metrology.absolute(row["reference_temperature"], "K")
+            duration(row["temperature_window"])
     elif kind == "recognitions":
         fields(row, "id", "acceptor", "issuer", "dimension", "from", "until")
         lookup(db, "labs", row["acceptor"])
@@ -123,6 +172,13 @@ def validate(db, kind, row):
         fields(row, "id", "instrument", "unit", "value", "standard_uncertainty", "observed_at")
         same_dimension(row["unit"], lookup(db, "instruments", row["instrument"]))
         metrology.from_reading(row)
+        row["observed_at"] = moment(row["observed_at"])
+    elif kind == "ambients":
+        fields(row, "id", "reading", "unit", "value", "standard_uncertainty", "observed_at")
+        lookup(db, "readings", row["reading"])
+        if metrology.unit(row["unit"]).dimension != "temperature":
+            raise ValueError("ambient observations must be temperatures")
+        metrology.temperature(row)
         row["observed_at"] = moment(row["observed_at"])
     elif kind == "revocations":
         fields(row, "id", "target_kind", "target", "effective_at", "reason")
